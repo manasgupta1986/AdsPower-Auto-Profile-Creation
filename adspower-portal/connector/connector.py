@@ -1,0 +1,611 @@
+import json
+import ipaddress
+import secrets
+from pathlib import Path
+import os
+import platform
+import time
+from datetime import datetime, timezone
+from typing import Dict, List, Optional, Tuple
+from urllib.parse import quote
+
+import requests
+
+RELEASE = "reliability-v2"
+PORTAL_BASE_URL = os.getenv("PORTAL_BASE_URL", "http://127.0.0.1:8000")
+CONNECTOR_NAME = os.getenv("CONNECTOR_NAME", platform.node() or "local-connector")
+CONNECTOR_HOST_OS = os.getenv("CONNECTOR_HOST_OS", platform.system())
+CONNECTOR_TOKEN = os.getenv("PORTAL_CONNECTOR_SHARED_TOKEN", "change-connector-token")
+ADSP_LOCAL_API_BASE = os.getenv("ADSP_LOCAL_API_BASE", "http://localhost:50325")
+ADSP_LOCAL_API_BEARER = os.getenv("ADSP_LOCAL_API_BEARER", "")
+POLL_SECONDS = int(os.getenv("CONNECTOR_POLL_SECONDS", "5"))
+CATEGORY_REFRESH_SECONDS = int(os.getenv("CONNECTOR_CATEGORY_REFRESH_SECONDS", "300"))
+
+CATEGORY_CACHE: Dict[str, Dict[str, str]] = {
+    "extension": {},
+    "application": {},
+}
+CONNECTOR_CATEGORY_SNAPSHOT: List[Dict] = []
+LAST_CATEGORY_REFRESH_TS = 0.0
+
+
+def utcnow_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def portal_headers():
+    return {"x-connector-token": CONNECTOR_TOKEN, "Content-Type": "application/json"}
+
+
+def adsp_headers():
+    headers = {"Content-Type": "application/json"}
+    if ADSP_LOCAL_API_BEARER:
+        headers["Authorization"] = f"Bearer {ADSP_LOCAL_API_BEARER}"
+    return headers
+
+
+def normalize_label(value: Optional[str]) -> str:
+    return " ".join(str(value or "").strip().lower().split())
+
+
+def get_connector_extension_categories_snapshot(force_refresh: bool = False) -> List[Dict]:
+    global CONNECTOR_CATEGORY_SNAPSHOT, LAST_CATEGORY_REFRESH_TS
+    now = time.time()
+    if not force_refresh and CONNECTOR_CATEGORY_SNAPSHOT and (now - LAST_CATEGORY_REFRESH_TS) < CATEGORY_REFRESH_SECONDS:
+        return CONNECTOR_CATEGORY_SNAPSHOT
+
+    extension_rows = fetch_all_extension_categories()
+    application_rows = fetch_all_application_categories()
+    merged: Dict[str, Dict] = {}
+
+    for row in application_rows:
+        category_id = str(row.get("id") or "").strip()
+        category_name = str(row.get("name") or "").strip()
+        normalized = normalize_label(category_name)
+        if not category_id or not category_name or not normalized:
+            continue
+        CATEGORY_CACHE["application"][normalized] = category_id
+        merged[normalized] = {
+            "category_id": category_id,
+            "category_name": category_name,
+            "category_source": "application",
+            "application_category_id": category_id,
+            "extension_category_id": "",
+        }
+
+    for row in extension_rows:
+        category_id = str(row.get("category_id") or "").strip()
+        category_name = str(row.get("category_name") or "").strip()
+        normalized = normalize_label(category_name)
+        if not category_id or not category_name or not normalized:
+            continue
+        CATEGORY_CACHE["extension"][normalized] = category_id
+        existing = merged.get(normalized)
+        if existing:
+            existing["extension_category_id"] = category_id
+            existing["category_name"] = existing.get("category_name") or category_name
+        else:
+            merged[normalized] = {
+                "category_id": category_id,
+                "category_name": category_name,
+                "category_source": "extension",
+                "application_category_id": "",
+                "extension_category_id": category_id,
+            }
+
+    snapshot = [merged[key] for key in sorted(merged, key=lambda item: merged[item]["category_name"].lower())]
+    CONNECTOR_CATEGORY_SNAPSHOT = snapshot
+    LAST_CATEGORY_REFRESH_TS = now
+    return CONNECTOR_CATEGORY_SNAPSHOT
+
+
+def portal_post(path, payload):
+    last = None
+    for attempt in range(3):
+        try:
+            response = requests.post(PORTAL_BASE_URL.rstrip("/") + path,
+                headers=portal_headers(), json=payload, timeout=(10, 75))
+            response.raise_for_status()
+            return response.json()
+        except requests.HTTPError as exc:
+            if exc.response.status_code < 500:
+                raise
+            last = exc
+        except requests.RequestException as exc:
+            last = exc
+        time.sleep(min(2 ** attempt, 8))
+    raise last
+
+
+def heartbeat():
+    try:
+        categories = get_connector_extension_categories_snapshot()
+    except Exception as exc:
+        print(f"Category sync warning: {type(exc).__name__}", flush=True)
+        categories = CONNECTOR_CATEGORY_SNAPSHOT
+    portal_post("/api/connector/heartbeat", {"name": CONNECTOR_NAME, "host_os": CONNECTOR_HOST_OS,
+        "extension_categories": categories, "protocol_version": 2})
+    print("Heartbeat OK", flush=True)
+
+
+def fetch_job(claim_token):
+    return portal_post("/api/connector/fetch-job", {"name": CONNECTOR_NAME,
+        "host_os": CONNECTOR_HOST_OS, "protocol_version": 2,
+        "claim_token": claim_token}).get("job")
+
+
+def send_result(job_id, status, result):
+    return portal_post(f"/api/connector/jobs/{job_id}/result", {"status": status, "result": result})
+
+
+def adsp_get(path: str, params: Optional[Dict] = None) -> Dict:
+    endpoint = f"{ADSP_LOCAL_API_BASE}{path}"
+    res = requests.get(endpoint, headers=adsp_headers(), params=params or {}, timeout=30)
+    res.raise_for_status()
+    return res.json() if "application/json" in res.headers.get("content-type", "") else {"raw": res.text}
+
+
+def adsp_post(path: str, payload: Dict, timeout: int = 30):
+    endpoint = f"{ADSP_LOCAL_API_BASE}{path}"
+    res = requests.post(endpoint, headers=adsp_headers(), data=json.dumps(payload), timeout=timeout)
+    body = res.json() if "application/json" in res.headers.get("content-type", "") else res.text
+    return res.status_code, body
+
+
+def fetch_all_extension_categories() -> List[Dict]:
+    rows = []
+    page = 1
+    while True:
+        data = adsp_get("/api/v2/category/list", {"page": page, "limit": 100})
+        batch = (((data or {}).get("data") or {}).get("list") or [])
+        if not batch:
+            break
+        rows.extend(batch)
+        if len(batch) < 100:
+            break
+        page += 1
+    return rows
+
+
+def fetch_all_application_categories() -> List[Dict]:
+    rows = []
+    page = 1
+    while True:
+        data = adsp_get("/api/v1/application/list", {"page": page, "page_size": 100})
+        batch = (((data or {}).get("data") or {}).get("list") or [])
+        if not batch:
+            break
+        rows.extend(batch)
+        if len(batch) < 100:
+            break
+        page += 1
+    return rows
+
+
+def resolve_extension_category_id(category_name: str) -> Tuple[str, Dict]:
+    clean_name = str(category_name or "").strip()
+    if not clean_name:
+        raise ValueError("Extension category name is empty")
+    if clean_name.isdigit():
+        return clean_name, {"source": "direct_numeric", "matched_name": clean_name}
+
+    wanted = normalize_label(clean_name)
+    if wanted in {"use team's extensions", "use teams extensions", "use team extensions", "team extensions", "follow team application", "team default"}:
+        return "0", {"source": "team_default", "matched_name": clean_name}
+    if wanted in CATEGORY_CACHE["application"]:
+        return CATEGORY_CACHE["application"][wanted], {"source": "application_cache", "matched_name": clean_name}
+    if wanted in CATEGORY_CACHE["extension"]:
+        return CATEGORY_CACHE["extension"][wanted], {"source": "extension_cache", "matched_name": clean_name}
+
+    application_rows = fetch_all_application_categories()
+    for row in application_rows:
+        name = row.get("name") or ""
+        normalized = normalize_label(name)
+        category_id = str(row.get("id") or "").strip()
+        if normalized and category_id:
+            CATEGORY_CACHE["application"][normalized] = category_id
+    if wanted in CATEGORY_CACHE["application"]:
+        return CATEGORY_CACHE["application"][wanted], {"source": "application_category", "matched_name": clean_name}
+
+    extension_rows = fetch_all_extension_categories()
+    for row in extension_rows:
+        name = row.get("category_name") or ""
+        normalized = normalize_label(name)
+        category_id = str(row.get("category_id") or "").strip()
+        if normalized and category_id:
+            CATEGORY_CACHE["extension"][normalized] = category_id
+    if wanted in CATEGORY_CACHE["extension"]:
+        return CATEGORY_CACHE["extension"][wanted], {"source": "extension_category_fallback", "matched_name": clean_name}
+
+    suggestions = []
+    for row in application_rows:
+        name = row.get("name") or ""
+        if wanted in normalize_label(name) or normalize_label(name) in wanted:
+            suggestions.append(name)
+    for row in extension_rows:
+        name = row.get("category_name") or ""
+        if wanted in normalize_label(name) or normalize_label(name) in wanted:
+            suggestions.append(name)
+    suggestions = list(dict.fromkeys([s for s in suggestions if s]))[:5]
+    suffix = f" Suggested matches: {', '.join(suggestions)}" if suggestions else ""
+    raise ValueError(f"Extension category '{clean_name}' was not found in AdsPower.{suffix}")
+
+
+def mask_payload_preview(payload: Dict, extension_resolution: Optional[Dict] = None) -> Dict:
+    proxy_cfg = payload.get("user_proxy_config") or {}
+    masked_proxy = {}
+    if proxy_cfg:
+        masked_proxy = {
+            "proxy_soft": proxy_cfg.get("proxy_soft"),
+            "proxy_type": proxy_cfg.get("proxy_type"),
+            "proxy_host": proxy_cfg.get("proxy_host"),
+            "proxy_port": proxy_cfg.get("proxy_port"),
+            "proxy_user": proxy_cfg.get("proxy_user"),
+            "proxy_password": "***" if proxy_cfg.get("proxy_password") else "",
+        }
+    return {
+        "name": payload.get("name"),
+        "group_id": payload.get("group_id"),
+        "country": payload.get("country"),
+        "ipchecker": payload.get("ipchecker"),
+        "sys_app_cate_id": payload.get("sys_app_cate_id"),
+        "extension_resolution": extension_resolution or {},
+        "user_proxy_config": masked_proxy,
+    }
+
+
+def prepare_payload_for_adspower(payload: Dict) -> Tuple[Dict, Dict]:
+    prepared = json.loads(json.dumps(payload))
+    extension_name = str(prepared.pop("extension_category_name", "") or "").strip()
+    extension_resolution = {}
+
+    if extension_name:
+        category_id, extension_resolution = resolve_extension_category_id(extension_name)
+        prepared["sys_app_cate_id"] = str(category_id)
+        extension_resolution = {
+            **extension_resolution,
+            "input_name": extension_name,
+            "resolved_sys_app_cate_id": str(category_id),
+        }
+
+    ipchecker = str(prepared.get("ipchecker", "") or "").strip().lower()
+    if ipchecker not in {"ip2location", "ipapi"}:
+        prepared.pop("ipchecker", None)
+    else:
+        prepared["ipchecker"] = ipchecker
+
+    return prepared, extension_resolution
+
+
+def create_profile_in_adspower(payload):
+    prepared_payload, extension_resolution = prepare_payload_for_adspower(payload)
+    endpoint = f"{ADSP_LOCAL_API_BASE}/api/v2/browser-profile/create"
+    res = requests.post(endpoint, headers=adsp_headers(), data=json.dumps(prepared_payload), timeout=60)
+    body = res.json() if "application/json" in res.headers.get("content-type", "") else res.text
+    return {
+        "status_code": res.status_code,
+        "body": body,
+        "payload_preview": mask_payload_preview(prepared_payload, extension_resolution),
+    }
+
+
+def extract_created_profile_id(result: Dict) -> Optional[str]:
+    if not isinstance(result, dict):
+        return None
+    body = result.get("body")
+    if not isinstance(body, dict):
+        return None
+    data = body.get("data") or {}
+    if isinstance(data, dict):
+        for key in ["profile_id", "id", "browser_id", "user_id"]:
+            value = data.get(key)
+            if value not in {None, ""}:
+                return str(value)
+    for key in ["profile_id", "id", "browser_id", "user_id"]:
+        value = body.get(key)
+        if value not in {None, ""}:
+            return str(value)
+    return None
+
+
+# Durable single-job state machine. No AdsPower create operation is retried automatically.
+STATE_DIR = Path(os.getenv("CONNECTOR_STATE_DIR", str(Path(__file__).resolve().parent / "state")))
+STATE_DIR.mkdir(parents=True, exist_ok=True)
+STATE_FILE = STATE_DIR / ("active-" + "".join(c if c.isalnum() or c in '-_' else '_' for c in CONNECTOR_NAME) + ".json")
+
+
+def save_state(state):
+    temp = STATE_FILE.with_suffix(".tmp")
+    with open(temp, "w", encoding="utf-8") as stream:
+        json.dump(state, stream, ensure_ascii=False)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temp, STATE_FILE)
+    try:
+        os.chmod(STATE_FILE, 0o600)
+    except OSError:
+        pass
+
+
+def load_state():
+    if not STATE_FILE.exists():
+        return None
+    # Corrupt journal is a hard stop, never silently create a new job.
+    with open(STATE_FILE, encoding="utf-8") as stream:
+        return json.load(stream)
+
+
+def api_ok(status, body):
+    return status == 200 and isinstance(body, dict) and body.get("code") == 0
+
+
+def stop_profile(profile_id):
+    status, body = adsp_post("/api/v2/browser-profile/stop", {"profile_id": profile_id})
+    if not api_ok(status, body):
+        raise RuntimeError("Browser close was not confirmed; keep profile on hold")
+
+
+def delete_profile_in_adspower(profile_id):
+    status, body = adsp_post("/api/v2/browser-profile/delete", {"Profile_id": [profile_id]})
+    if not api_ok(status, body):
+        raise RuntimeError("AdsPower did not confirm deletion; cleanup remains pending")
+    return {"status_code": status, "body": body}
+
+
+class BrowserProbe:
+    def __init__(self, ws):
+        self.ws = ws
+        self.serial = 0
+
+    def call(self, method, params=None, session_id=None):
+        self.serial += 1
+        current = self.serial
+        message = {"id": current, "method": method, "params": params or {}}
+        if session_id:
+            message["sessionId"] = session_id
+        self.ws.send(json.dumps(message))
+        while True:
+            response = json.loads(self.ws.recv())
+            if response.get("id") == current:
+                if "error" in response:
+                    raise RuntimeError("Browser debug command failed: " + method)
+                return response.get("result", {})
+
+    def read_ip(self, session_id):
+        self.call("Page.navigate", {"url": "https://api.ipify.org?format=json"}, session_id)
+        deadline = time.monotonic() + 35
+        while time.monotonic() < deadline:
+            time.sleep(0.5)
+            response = self.call("Runtime.evaluate", {
+                "expression": "document.readyState === 'complete' ? document.body.innerText : ''",
+                "returnByValue": True}, session_id)
+            raw = response.get("result", {}).get("value", "")
+            try:
+                value = json.loads(raw).get("ip")
+                ip = ipaddress.ip_address(value)
+                if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+                    ip = ip.ipv4_mapped
+                if ip.is_global:
+                    return str(ip)
+            except (ValueError, TypeError, AttributeError):
+                pass
+        raise RuntimeError("Browser outside-IP page did not return a public IP")
+
+
+def resolve_browser_ip(profile_id, state):
+    import websocket
+    # Persist BEFORE opening: an interrupted start may have opened the browser.
+    state['browser_may_be_open'] = True
+    save_state(state)
+    status, body = adsp_post("/api/v2/browser-profile/start", {
+        "profile_id": profile_id, "headless": "1", "last_opened_tabs": "0", "proxy_detection": "0"}, timeout=75)
+    if not api_ok(status, body):
+        raise RuntimeError("AdsPower could not start the browser for IP verification")
+    endpoint = body.get("data", {}).get("ws", {}).get("puppeteer")
+    if not endpoint:
+        raise RuntimeError("AdsPower returned no browser debug websocket")
+    ws = None
+    try:
+        ws = websocket.create_connection(endpoint, timeout=40, suppress_origin=True)
+        probe = BrowserProbe(ws)
+        targets = probe.call("Target.getTargets").get("targetInfos", [])
+        # New profiles must never retain unverified survey tabs. Work only on this new profile.
+        target = probe.call("Target.createTarget", {"url": "about:blank"})['targetId']
+        for other in targets:
+            if other.get('type') == 'page':
+                probe.call("Target.closeTarget", {"targetId": other['targetId']})
+        session = probe.call("Target.attachToTarget", {"targetId": target, "flatten": True})['sessionId']
+        probe.call("Page.enable", {}, session)
+        first = probe.read_ip(session)
+        probe.call("Page.navigate", {"url": "about:blank"}, session)
+        second = probe.read_ip(session)
+        probe.call("Page.navigate", {"url": "about:blank"}, session)
+        if first != second:
+            raise RuntimeError("Outside IP changed during browser verification; use a sticky proxy session")
+    finally:
+        if ws:
+            ws.close()
+    stop_profile(profile_id)
+    state['browser_may_be_open'] = False
+    save_state(state)
+    return {"resolved_public_ip": first, "source": "AdsPower browser / ipify; geo: ipapi.co",
+            "checked_at": utcnow_iso(), "resolved_country": None,
+            "resolved_region": None, "resolved_city": None}
+
+
+def add_geolocation(check):
+    # Query the explicit IP already observed in the browser, NOT another proxy session.
+    response = requests.get("https://ipapi.co/" + check['resolved_public_ip'] + "/json/", timeout=(10, 25))
+    response.raise_for_status()
+    geo = response.json()
+    if geo.get('error'):
+        raise RuntimeError("Geolocation service could not locate the observed IP")
+    check.update(resolved_country=geo.get('country_code') or geo.get('country'),
+                 resolved_region=geo.get('region'), resolved_city=geo.get('city'))
+    return check
+
+
+def result_payload(state, check=None):
+    result = dict(state.get('create_result') or {})
+    result['claim_token'] = state['claim_token']
+    if state.get('profile_id'):
+        result['body'] = {"code": 0, "data": {"profile_id": state['profile_id']}}
+    result['outside_ip_check'] = dict(check or state.get('check') or {})
+    return result
+
+
+def report_hold(state, status, error=None):
+    check = dict(state.get('check') or {})
+    check['status'] = status
+    if error:
+        check['error'] = str(error)
+    try:
+        send_result(state['job']['id'], status, result_payload(state, check))
+    except Exception as exc:
+        print(f"Hold report pending: {type(exc).__name__}", flush=True)
+
+
+def advance(state):
+    stage = state['stage']
+    if stage == 'claim':
+        job = fetch_job(state['claim_token'])
+        if not job:
+            STATE_FILE.unlink(missing_ok=True)
+            return
+        state.update(job=job, stage='ready')
+        save_state(state)
+        stage = 'ready'
+    if stage == 'creating':
+        # Crash or ambiguous response: never retry create, as it may already exist.
+        state['stage'] = 'manual_review'
+        save_state(state)
+        stage = 'manual_review'
+    if stage == 'ready':
+        state['stage'] = 'creating'
+        save_state(state)
+        try:
+            result = create_profile_in_adspower(state['job']['payload'])
+        except Exception:
+            state['stage'] = 'manual_review'
+            save_state(state)
+            report_hold(state, 'manual_review', 'Create response was ambiguous. Check AdsPower by profile name; do not recreate automatically.')
+            return
+        state['create_result'] = result
+        if not api_ok(result.get('status_code'), result.get('body')):
+            # Even explicit create failures are held for manual reconciliation, not blindly replayed.
+            state['stage'] = 'manual_review'
+        else:
+            state['profile_id'] = extract_created_profile_id(result)
+            state['stage'] = 'verify' if state['profile_id'] else 'manual_review'
+        save_state(state)
+        stage = state['stage']
+    if stage == 'manual_review':
+        report_hold(state, 'manual_review', 'Creation needs manual reconciliation. This connector is paused; do not delete its state file without checking AdsPower and portal locks.')
+        return
+    if stage == 'location_review':
+        report_hold(state, 'location_review', 'Requested and detected location differ or are unknown. Fix the provider targeting or geolocation issue, then restart the connector to recheck.')
+        return
+    if stage == 'verify':
+        try:
+            if state.get('browser_may_be_open'):
+                stop_profile(state['profile_id'])
+                state['browser_may_be_open'] = False
+                save_state(state)
+            state['check'] = resolve_browser_ip(state['profile_id'], state)
+            save_state(state)
+            add_geolocation(state['check'])
+            state['stage'] = 'validate'
+            save_state(state)
+            stage = 'validate'
+        except Exception as exc:
+            if state.get('browser_may_be_open'):
+                try:
+                    stop_profile(state['profile_id'])
+                    state['browser_may_be_open'] = False
+                    save_state(state)
+                except Exception:
+                    pass
+            report_hold(state, 'unverified', 'Browser verification pending: ' + str(exc))
+            return
+    if stage == 'validate':
+        try:
+            check = state['check']
+            validation = portal_post(f"/api/connector/jobs/{state['job']['id']}/validate-outside-ip", {
+                "claim_token": state['claim_token'], "profile_id": state['profile_id'],
+                **{key: check.get(key) for key in ['resolved_public_ip','resolved_country','resolved_region','resolved_city']}})
+            check['validation'] = validation
+            if not validation.get('unique'):
+                state['stage'] = 'cleanup'
+            elif not validation.get('accepted'):
+                check['status'] = 'location_review'
+                state['stage'] = 'location_review'
+            else:
+                check['status'] = 'accepted'
+                state.update(stage='result', final_status='completed')
+            save_state(state)
+            stage = state['stage']
+            if stage == 'location_review':
+                report_hold(state, 'location_review')
+                return
+        except Exception:
+            # Do not alter a possibly committed admission decision, nor delete on network failure.
+            print('Portal validation pending; profile retained and must not be used.', flush=True)
+            return
+    if stage == 'cleanup':
+        try:
+            state['check']['delete_result'] = delete_profile_in_adspower(state['profile_id'])
+            state['check']['status'] = 'duplicate_deleted'
+            state.update(stage='result', final_status='failed')
+            save_state(state)
+            stage = 'result'
+        except Exception as exc:
+            report_hold(state, 'cleanup_pending', str(exc))
+            return
+    if stage == 'result':
+        send_result(state['job']['id'], state['final_status'], result_payload(state))
+        print(f"Job {state['job']['id']}: {state['final_status']} (acknowledged)", flush=True)
+        STATE_FILE.unlink(missing_ok=True)
+
+
+def main():
+    # Prevent two copies on the same machine/state directory from executing one journal.
+    lock = open(STATE_FILE.with_suffix('.lock'), 'a+b')
+    try:
+        if os.name == 'nt':
+            import msvcrt
+            lock.seek(0); lock.write(b'0'); lock.flush(); lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        raise SystemExit('Connector already running for this state directory/name')
+    print(f"Starting {RELEASE}: {CONNECTOR_NAME}. Held profiles must not be used.", flush=True)
+    state = load_state()
+    if state and state.get('stage') == 'location_review':
+        state['stage'] = 'verify'
+        save_state(state)
+    last_heartbeat = 0
+    while True:
+        try:
+            if time.monotonic() - last_heartbeat > 45:
+                try:
+                    heartbeat()
+                except Exception as exc:
+                    print(f"Heartbeat pending: {type(exc).__name__}; recovery continues", flush=True)
+                last_heartbeat = time.monotonic()
+            state = load_state()
+            if not state:
+                state = {'stage': 'claim', 'claim_token': secrets.token_urlsafe(24)}
+                save_state(state)
+            advance(state)
+        except KeyboardInterrupt:
+            print('Stopped safely; local journal retained for restart.', flush=True)
+            return
+        except Exception as exc:
+            print(f"Recovery pending: {type(exc).__name__}: {exc}", flush=True)
+        time.sleep(max(POLL_SECONDS, 5))
+
+
+if __name__ == '__main__':
+    main()
