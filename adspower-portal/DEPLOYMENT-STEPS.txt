@@ -1,0 +1,125 @@
+READ UPDATE-MONITORING-V3.txt FIRST.
+
+EMARKET PORTAL — MONITORING-V3
+
+TESTED: local Python compilation, JavaScript syntax, 16 automated regression tests,
+and additive upgrade of the prior ZIP's SQLite fixture without changing its row counts.
+NOT TESTED: your live Render/PostgreSQL service, AdsPower desktop, proxy providers,
+mobile/Firefox browser kernels, or actual city geolocation. Pilot before production use.
+Browser verification requires a Chromium-based AdsPower profile with a working CDP
+websocket and AdsPower Local API V2 start/stop/delete support. Update AdsPower first.
+
+WHAT CHANGES
+- HK in frontend/backend/import prefix map and independent location dropdown.
+- Old CN / Hong Kong SAR plans remain unchanged; comparisons recognize them as HK.
+- Durable local connector journal, claim tokens, idempotent result acknowledgements.
+- Old connectors cannot claim NEW jobs. Stop every old connector before rollout.
+- Browser-based IP check, two observations; browser closed before final validation.
+- Master-scoped admission is serialized on SQLite and PostgreSQL.
+- Duplicate profiles: delete automatically, mark failed ONLY after API code 0.
+- Network problems: retain unverified profile, keep proxy locked; retry.
+- Location unknown/mismatch: location_review; do not use; connector pauses its queue.
+- Ambiguous creation: manual_review; never auto-create again; connector pauses queue.
+- No survey URLs opened by the verification flow; new profile tabs reset to blank.
+- UI shows requested and detected location, source and check time.
+- No bundled database, .env secrets, or production changes to existing profiles.
+
+IMPORTANT LIMITATIONS
+A held profile still exists in AdsPower and a person can manually open it. Portal
+hold is not an AdsPower permission block. Tell analysts NOT TO OPEN held profiles.
+IP uniqueness is measured at creation time, not on future launches. Require sticky
+provider sessions. Two equal observations cannot guarantee the IP never rotates.
+City comparisons use normalized names, not geographic distance or every alias.
+Unknown/mismatched city goes to review; it is not silently accepted or deleted.
+No provider account integration: dropdown choices do not configure proxy routing.
+Geolocation uses ipapi.co; outages, quotas, VPN blocking or inaccurate data cause holds.
+Profile IP lookup goes to ipify from the browser; its IP is sent to ipapi.co for geo.
+Older profiles are NOT backfilled with real IPs or rechecked by this deployment.
+Already-running legacy jobs are NOT automatically retried or adopted.
+Connector state contains proxy credentials; keep it private, never commit/share it.
+A held job pauses that connector's queue deliberately. Other connectors can work.
+
+BEFORE DEPLOYING
+1. Pause new jobs and stop ALL connectors with Ctrl+C. Reconcile existing running
+   jobs against AdsPower before upgrade. Do not release locks to bypass stuck jobs.
+2. Download current GitHub ZIP and record Render's current live commit.
+3. Back up the REAL production DB. Code ZIP is NOT a DB backup.
+4. Render > service > Environment: preserve all existing variables, especially
+   DATABASE_URL, PORTAL_DB_PATH, PORTAL_SECRET_KEY and shared connector token.
+5. If DATABASE_URL exists, keep it exactly as it is. Use your actual database's
+   Backup/Recovery/Export facility. A Free or external DB may need its own export.
+6. If using SQLite, PORTAL_DB_PATH MUST name the EXISTING database on a persistent
+   disk. Back up that file consistently while writes are paused, including WAL
+   handling if applicable. Do not invent a new path or switch databases during rollout.
+7. If you cannot locate/back up the DB, STOP. Do not deploy yet.
+
+CODE DEPLOYMENT
+1. Download ZIP; Windows right-click > Extract All.
+2. GitHub Desktop: choose repo > Repository > Show in Explorer/Finder.
+3. Copy new app/, connector/, tests/, requirements.txt and other supplied source
+   files into repo root; Replace files. Preserve .git, .env, .venv, portal.db,
+   SQLite sidecars, and connector/state. Do not delete existing data/config.
+4. If GitHub Desktop shows portal.db/.env/state as changed, DO NOT COMMIT those.
+5. Commit: Deploy monitoring-v3; Push origin on the branch Render uses.
+6. Render may auto-deploy. Otherwise dashboard.render.com > service > Manual Deploy
+   > Deploy latest commit. No need to start a second deploy if one is underway.
+7. Existing build command should install requirements.txt. Preserve start command.
+8. If startup says deployment stopped to protect data, do not bypass it: verify
+   existing persistent DB configuration. Never point to a blank DB to make it green.
+9. Open https://portal.emarketinsights.com/health; expect release monitoring-v3.
+10. Open /login; sign in; hard-refresh; check old projects and profile counts.
+11. New DB column claim_token is added; no project deletion or location migration.
+
+ONE WINDOWS CONNECTOR FIRST
+1. Keep AdsPower running, logged in, Local API enabled. Update to latest patch.
+2. Preserve the machine's existing connector name, portal URL, API address,
+   shared token and AdsPower bearer environment variables. Different machines
+   should have different names; assigned jobs require the exact old name.
+3. Back up connector folder. Copy new files into the existing project folder.
+4. Open project root in Explorer, type powershell in address bar, press Enter.
+5. Run: py -m venv .venv
+6. Run: .\.venv\Scripts\python.exe -m pip install -r connector\requirements.txt
+7. Run: powershell -NoProfile -ExecutionPolicy Bypass -File .\connector\start_connector.ps1
+   This policy override applies only to that launched PowerShell process.
+8. Enter URL/name/token if asked. Shared token is in Render Environment. Do not
+   paste secrets into screenshots. Keep existing ADSP_LOCAL_API_BEARER if required.
+9. Wait for Starting monitoring-v3 and Heartbeat OK.
+
+MAC / LINUX CONNECTOR
+From project root: python3 -m venv .venv
+.venv/bin/python -m pip install -r connector/requirements.txt
+Set existing environment variables using your existing launcher, then run:
+.venv/bin/python -u connector/connector.py
+Do not use placeholder secrets or change connector name during an active journal.
+
+PILOT GATE
+Use a NEW test Master and sub-projects, not a production project.
+- One known sticky, correctly targeted proxy -> completed; IP and location shown.
+- Two different endpoints with same outside IP under same master -> second failed
+  only after confirmed deletion; first profile must remain.
+- Another sub-project under same master -> same duplicate protection.
+- Country/city mismatch -> location_review; remains in AdsPower, must not be used.
+- Disconnect internet briefly during result reporting -> restart restores journal,
+  no second create. Avoid intentionally interrupting creation in production.
+- Check /login, existing project counts, nesting, HK dropdown.
+After pilot passes update every connector; do not run mixed versions.
+
+HELD STATES
+unverified: keep connector running; retry is automatic. Check network, API, browser,
+WebSocket, proxy and geo availability. Profile and proxy remain reserved.
+location_review: check detected/requested location and provider sticky credentials.
+After fixing provider or geolocation, restart same connector; same profile rechecked.
+Do not edit the portal plan expecting the already-created job snapshot to change.
+manual_review: inspect AdsPower by exact job/profile name and portal job record.
+No automatic reset is provided because create may have succeeded. Ask maintainer
+for controlled reconciliation; do not delete state or recreate the job blindly.
+cleanup_pending: deletion failed/ambiguous; automatic retries. Check AdsPower.
+If profile was already deleted but API still reports failure, request reconciliation.
+Do not clear local journal just to resume queue or use Release all locks.
+
+ROLLBACK
+Stop all connectors and pause jobs. Restore prior GitHub commit and deploy it.
+Restore matching old connector CODE; preserve current journals and DB backup.
+New held states are not understood by old code. Reconcile them before resuming.
+Do not blindly restore DB after new jobs ran: that can orphan actual AdsPower
+profiles and erase audit history. Coordinate DB restore only with reconciliation.
