@@ -1,0 +1,23 @@
+{
+  "requirements.txt": "0af359b82172ea5c13209bbeab08ab7595bc68c9d2d8199920e5e4c22254c0e9",
+  "sample_analysts.txt": "f2cc5b85908ef08229277017f2abe1032783a324202337c8033d0f759fddb00e",
+  "sample_country_plan.csv": "242cc157f7c7727f6b3e5eb032cd9d91b6f7f13ef1954fef1a460f0d77400903",
+  "sample_proxies.csv": "1dd2a7748a4678565359ef248b52e1264797f36ff4d3bcbb1799969592df773a",
+  "start_portal.sh": "37ad13d2c805e3c00cfc85c8bff90c744d49168a47c391ad3ae4d74477551372",
+  ".gitignore": "e3678dc561439462fbe2d111114cb72156c7fbafe185e8ff816c960fed58bf8a",
+  "QC-RESULTS.txt": "bdf8b017863b0751bca12898b1118e11e349c5777c96994c5ab575ccc7f4a54e",
+  "INSTALL-STABILITY-V4.txt": "06b6152725e8af092627f0e965876afa5f5ddf888cebeafa2db1f784dd77299c",
+  "app/main.py": "fd651f982c3ee81cfaa0853f6729914a8ac499ad63c33db559294fc9bfa4cdb4",
+  "connector/connector.py": "45a6b84e919139868a24eb39b998983b4bc42519ebeb6313053e88a38f62c7d5",
+  "connector/start_connector.sh": "796fc54589ff2b2d3770e2cf9fdecd95dc549ee00f55e37f07812e82d8a8deea",
+  "connector/requirements.txt": "59ac8b82081f017ef3187dba928b445ff54be7642025d4d6073dca1769869733",
+  "connector/start_connector.ps1": "9a2a56ec8de296469aca1a4f4349ca86c617b32b3daba7ae8908e351412576bb",
+  "tests/test_release.py": "39ecc56eafe90cceb097c6018171d4cc4176882cf472119a5632901bf799bc08",
+  "tests/requirements.txt": "5d5fa16caa5f925660c5b3a18c5c5aa0986761a60b5724364362d3668ba311dc",
+  "tests/test_stability.py": "265fb20d1f1bbe6c026db7917a09c31d8a4dc30a4d28186f290b7ce8cd84c870",
+  "tests/test_close.py": "ae3b55f65e85fe2dec088dcf147e840f733e8e867588595e22773839340c5da7",
+  "tests/browser_navigation.py": "6e98186e7dd1646ef85c7615df6bb8b66adf7f76ba0c5045d157483d24f33c73",
+  "app/static/location_index.json": "1094829f4c2c240670c927cac61eacf88b4bc938db2808336c8eab8dba395390",
+  "app/templates/app.html": "ef7d9df34d4cc039f09ddb483e675bcf860288c9bedfd5bed3af7ad681d0069d",
+  "app/templates/login.html": "0476e7d8a9fc845821248b2dc9886f3b414c19808af0c2744311e99bcf4e24c0"
+}
