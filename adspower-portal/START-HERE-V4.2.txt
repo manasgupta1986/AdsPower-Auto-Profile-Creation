@@ -1,0 +1,157 @@
+START HERE - stability-v4.2-geo
+FULL REPLACEMENT PORTAL + CONNECTOR. Follow this guide, not the previous-release-notes.
+
+WHY THIS UPDATE
+ipapi.co returned HTTP 429 / RateLimited. This release routes location lookups
+through your portal with a single centrally configured authenticated provider key.
+It caches successful lookups for 24 hours in your existing portal database.
+There is no free-endpoint fallback and no bypass of duplicate-IP/location checks.
+This does not purchase a subscription, deploy Render, or change your live data.
+
+BEFORE STARTING
+1. Ask all teammates to stop connectors. Stop yours with Control+C too.
+2. Do not create more jobs, delete recovery files, delete held profiles, or release locks.
+3. Back up your existing database using your existing database backup process.
+   If you cannot verify the database backup exists, stop before deploying.
+4. Back up your GitHub code and your Mac/Windows connector folder.
+   Your local connector/state folder must stay where it is.
+5. Keep your existing Render DATABASE_URL, PORTAL_SECRET_KEY,
+   PORTAL_CONNECTOR_SHARED_TOKEN, and admin settings unchanged.
+
+A. OBTAIN THE CENTRAL LOCATION KEY (ADMIN ONLY)
+1. Open https://ipapi.co/pricing/ (ipapi.CO, not ipapi.com).
+2. Select a production plan appropriate to your expected lookup count and
+   complete the provider's account/subscription process yourself.
+3. Obtain the API key and usage instructions from that account.
+   This release sends it as the key query parameter to the explicit-IP JSON API.
+4. Keep the key private. Do not put it in GitHub, screenshots, this chat,
+   analysts' terminals, or the proxy CSV.
+5. This is NOT the AdsPower API key and NOT the portal connector shared token.
+   Do not buy another subscription if your company already has a suitable ipapi.co key.
+
+B. UPDATE GITHUB SOURCE WITHOUT LOSING DATA
+1. Extract this ZIP. Find the folder containing app, connector, requirements.txt.
+2. Open your existing repository folder in Finder/File Explorer.
+3. Copy release files INTO that folder, replacing matching source files.
+   Do not delete the existing repository folder first.
+4. Preserve .git, .env, .venv, connector/state, portal.db and SQLite sidecars.
+   No real database or recovery state is bundled in this release.
+5. In GitHub Desktop review changes, commit:
+   Deploy v4.2 central geolocation cache and quota recovery
+   Then click Push origin.
+   If you upload through the GitHub website, preserve app/ and connector/
+   structure. The repository root must still contain requirements.txt.
+6. Do not change the Render database connection or startup command.
+
+C. SET THE KEY ON RENDER AND DEPLOY
+1. Go to https://dashboard.render.com/ and open the PORTAL WEB SERVICE,
+   not the PostgreSQL database resource.
+2. Open Environment, then Edit/Add Environment Variable.
+3. Add this one variable:
+   Key: PORTAL_GEO_API_KEY
+   Value: your private ipapi.co API key
+4. Keep all existing environment variables as they are.
+5. Use the Save option offered by Render. Saving may trigger a deployment.
+6. Ensure the latest GitHub commit above is the one deployed. If needed use
+   Manual Deploy > Deploy latest commit. Do not start simultaneous deploys.
+7. Wait until Live. Then open:
+   https://portal.emarketinsights.com/health
+   It must show release: stability-v4.2-geo
+8. Open the portal and hard refresh. Check old projects still open.
+9. Do NOT use Cancel unfinished jobs for this update: that would cancel the
+   held job you want to recover. Existing cancellation controls remain available
+   only for your separate administrative decisions.
+
+D. UPDATE YOUR MAC FIRST - KEEP THE SAME CONNECTOR IDENTITY
+1. Leave all other team connectors stopped.
+2. In Finder, open your EXISTING folder:
+   /Users/manas.gupta/Desktop/EMI/Bulk profile creation/adspower-portal
+3. Copy the new connector/connector.py and connector/requirements.txt into
+   its existing connector folder and choose Replace.
+4. Do not replace, remove or copy someone else's connector/state folder.
+   Recovery requires the same state and connector name that created the held job.
+5. Open Terminal. Run:
+   cd "/Users/manas.gupta/Desktop/EMI/Bulk profile creation/adspower-portal"
+   ./.venv/bin/python -m pip install -r connector/requirements.txt
+6. If the venv does not exist, run these first:
+   python3 -m venv .venv
+   ./.venv/bin/python -m pip install -r connector/requirements.txt
+7. In the SAME Terminal set:
+   export PORTAL_BASE_URL="https://portal.emarketinsights.com"
+   export CONNECTOR_NAME="Manas-Mac-Test"
+   export ADSP_LOCAL_API_BASE="http://localhost:50325"
+   export CONNECTOR_RECOVERY_ONLY="1"
+   Use your actual AdsPower Local API address if different.
+8. If this Terminal no longer has your credentials, enter them privately:
+   read -s "PORTAL_CONNECTOR_SHARED_TOKEN?Paste portal connector token, then press Return: "
+   export PORTAL_CONNECTOR_SHARED_TOKEN
+   printf '\n'
+   read -s "ADSP_LOCAL_API_BEARER?Paste this AdsPower login's Local API key, then press Return: "
+   export ADSP_LOCAL_API_BEARER
+   printf '\n'
+9. Keep AdsPower open and signed in. Run:
+   ./.venv/bin/python -u connector/connector.py
+10. Startup must say stability-v4.2-geo: Manas-Mac-Test.
+    Both portal_release and diagnostics.release must be stability-v4.2-geo.
+
+E. SAFE RECOVERY TEST
+1. Recovery-only=1 does NOT claim new pending jobs. It can resume the saved job.
+2. If the saved job is at geo, the connector retries only location lookup,
+   then runs the existing Master-level duplicate-IP and requested-location checks.
+   It must not create a second profile for that saved job.
+3. An already scheduled retry is respected. Watch next_retry_at; do not delete
+   state files to speed it up.
+4. Success requires portal job completed AND outside-IP status confirmed.
+   Location review, unverified or cleanup pending is NOT ready for analyst use.
+5. If the server has been paused by an earlier cancellation operation, no job
+   can advance. With every OTHER connector stopped and your connector still
+   recovery-only=1, the admin may use the existing resume page:
+   https://portal.emarketinsights.com/admin/resume-jobs
+   Follow its confirmation (RESUME NEW JOBS). This changes the global queue
+   control, so keep other connectors stopped while testing.
+6. If you see recovery_only_idle and have no saved job, nothing is broken.
+   Cancelled jobs are not restored automatically, and this update does not
+   recreate or adopt old profiles. Reconcile any existing profile before making
+   a new test job. Test a new job only with an unused proxy and intended assignment.
+7. To allow new jobs AFTER successful held-job recovery, check only your
+   intended test job is assigned to this connector. Stop it, then run:
+   export CONNECTOR_RECOVERY_ONLY="0"
+   ./.venv/bin/python -u connector/connector.py
+   This may process ALL eligible queued jobs, not just one. Use a distinct test
+   connector assignment if you need to restrict the pilot to one new job.
+
+F. WHAT THE NEW ERRORS MEAN
+GEO_NOT_CONFIGURED: set PORTAL_GEO_API_KEY on the portal, not on the computer.
+GEO_AUTH_FAILED: provider rejected the key/subscription; check it in your account.
+GEO_RATE_LIMITED: provider quota reached; all uncached lookups share a cooldown.
+GEO_UNAVAILABLE: provider/network failed; location-only retry later.
+GEO_INVALID_RESPONSE: response missing country or has a different IP; kept held.
+GEO_BUSY: another location lookup is in progress; retry later.
+The existing 20-second monitoring checks continue, with screen/connector timestamps.
+next_retry_at is the retry time, not a guaranteed provider quota reset.
+429 uses at least 15 minutes, longer if Retry-After requests it. Authentication
+and missing-key holds retry after 1 hour; temporary network errors after 5 min.
+Cooldown and cache persist in the portal DB across restarts/deploys.
+No quota workaround is attempted. Paid services can also run out of quota.
+
+G. ROLL OUT TO TEAM ONLY AFTER YOUR PILOT PASSES
+1. Give every operator this package's connector.py and requirements.txt.
+2. Stop their old connector and replace ONLY those source files in the existing
+   connector folder, preserving connector/state, name and their own credentials.
+3. They do not need the geolocation key. It stays on Render.
+4. They still need the portal connector token and their AdsPower Local API key.
+5. Start one operator at a time; check versions, job results and profile count.
+6. Do not run two connectors with the same name/recovery folder simultaneously.
+
+TESTING AND LIMITS
+See QC-RESULTS.txt for this build's actual local results.
+Local tests use mocked provider responses, not a purchased live provider account.
+Live Render/PostgreSQL and your Windows/Mac AdsPower recovery have NOT been tested
+by the assistant. Perform the pilot above. Geolocation data may differ from the
+proxy provider, especially city; location mismatches remain held for review.
+Country/HK support, cancellation controls, proxy locks and duplicate-IP rules
+are retained. Cache does not replace or skip project-level uniqueness checks.
+
+Sources checked:
+https://ipapi.co/api/
+https://ipapi.co/pricing/
