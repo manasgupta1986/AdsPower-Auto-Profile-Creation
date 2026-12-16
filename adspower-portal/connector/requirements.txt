@@ -1,3 +1,0 @@
-requests>=2.31,<3
-PySocks>=1.7,<2
-websocket-client>=1.8,<2
